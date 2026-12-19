@@ -54,6 +54,7 @@ RUN git clone --branch main https://github.com/rnr1721/lsp-runner.git /usr/local
 | Command | Description |
 |---|---|
 | `lsp-runner start` | Auto-detect language, daemonize, start LSP server |
+| `lsp-runner start --root DIR` | Same, with DIR as the project (default: `$HOME`, or `$LSP_ROOT`) |
 | `lsp-runner stop` | Graceful shutdown with SIGTERM/SIGKILL escalation |
 | `lsp-runner status` | Show status (running/stopped + language + PID) |
 | `lsp-runner language` | Print detected language (go, php, typescript, python...) |
