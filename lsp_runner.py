@@ -50,6 +50,9 @@ import threading
 import time
 
 HOME = os.path.expanduser("~")
+# Directory the LSP server treats as the project. Defaults to HOME; set with
+# `lsp-runner start --root DIR` or the LSP_ROOT environment variable.
+PROJECT_ROOT = HOME
 SOCKET_PATH = "/tmp/lsp.sock"
 _request_counter = itertools.count(1)
 
@@ -145,7 +148,10 @@ class LanguageDetector:
             if os.path.exists(self._cache_file):
                 with open(self._cache_file) as f:
                     data = json.load(f)
-                    if time.time() - data.get("timestamp", 0) < 3600:
+                    if (
+                        time.time() - data.get("timestamp", 0) < 3600
+                        and data.get("root", HOME) == PROJECT_ROOT
+                    ):
                         return data.get("language")
         except (OSError, ValueError, json.JSONDecodeError):
             pass
@@ -153,16 +159,16 @@ class LanguageDetector:
 
     def _validate_cache(self, language_entry):
         """Validate cached language still exists and has a server."""
-        marker = os.path.join(HOME, language_entry["marker"])
+        marker = os.path.join(PROJECT_ROOT, language_entry["marker"])
         if not os.path.exists(marker):
             return False
         return get_server(self.config, language_entry["language"]) is not None
 
     def _scan_project(self):
         """Scan project for language markers with early exit and pruning."""
-        # First: cheap check at HOME root.
+        # First: cheap check at the project root.
         for entry in self.config.get("detection", []):
-            marker = os.path.join(HOME, entry["marker"])
+            marker = os.path.join(PROJECT_ROOT, entry["marker"])
             if os.path.exists(marker):
                 return entry
 
@@ -171,8 +177,8 @@ class LanguageDetector:
             entry["marker"]: entry for entry in self.config.get("detection", [])
         }
 
-        for root, dirs, files in os.walk(HOME, topdown=True):
-            depth = root[len(HOME) :].count(os.sep)
+        for root, dirs, files in os.walk(PROJECT_ROOT, topdown=True):
+            depth = root[len(PROJECT_ROOT) :].count(os.sep)
             if depth > 3:
                 dirs.clear()
                 continue
@@ -192,7 +198,14 @@ class LanguageDetector:
         try:
             os.makedirs(os.path.dirname(self._cache_file), exist_ok=True)
             with open(self._cache_file, "w") as f:
-                json.dump({"language": language_entry, "timestamp": time.time()}, f)
+                json.dump(
+                    {
+                        "language": language_entry,
+                        "root": PROJECT_ROOT,
+                        "timestamp": time.time(),
+                    },
+                    f,
+                )
         except OSError:
             pass
 
@@ -215,6 +228,18 @@ def get_pid_file(config):
 
 def get_lang_file(config):
     return os.path.join(os.path.dirname(get_pid_file(config)), "lsp-language")
+
+
+def get_root_file(config):
+    return os.path.join(os.path.dirname(get_pid_file(config)), "lsp-root")
+
+
+def get_running_root(config):
+    root_file = get_root_file(config)
+    if os.path.exists(root_file):
+        with open(root_file) as f:
+            return f.read().strip()
+    return "unknown"
 
 
 def get_running_language(config):
@@ -844,12 +869,12 @@ def start_lsp_process(server, config):
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=log_fh,
-        cwd=HOME,
+        cwd=PROJECT_ROOT,
         env={**os.environ, **server.get("env", {})},
     )
 
     reader = LSPStdoutReader(proc.stdout)
-    workspace_uri = f"file://{HOME}"
+    workspace_uri = f"file://{PROJECT_ROOT}"
     init_request = {
         "jsonrpc": "2.0",
         "id": next(_request_counter),
@@ -858,9 +883,12 @@ def start_lsp_process(server, config):
             "processId": proc.pid,
             "clientInfo": {"name": "depthnet-lsp-runner", "version": "2.1"},
             "rootUri": workspace_uri,
-            "rootPath": HOME,
+            "rootPath": PROJECT_ROOT,
             "workspaceFolders": [
-                {"uri": workspace_uri, "name": os.path.basename(HOME) or "home"}
+                {
+                    "uri": workspace_uri,
+                    "name": os.path.basename(PROJECT_ROOT) or "home",
+                }
             ],
             "capabilities": {
                 "textDocument": {
@@ -1027,7 +1055,7 @@ def parse_lsp_response(method, response, max_results):
     elif method == "symbols":
         out = []
 
-        def flatten(items):
+        def flatten(items, parent=None):
             for s in items:
                 rng = s.get("selectionRange") or s.get("range") or {}
                 start = rng.get("start", {})
@@ -1038,15 +1066,19 @@ def parse_lsp_response(method, response, max_results):
                         "col": start.get("character", 0) + 1,
                         "context": s.get("name", ""),
                         "kind": s.get("kind", 0),
+                        "container": parent.get("name", "") if parent else "",
+                        "container_kind": parent.get("kind", 0) if parent else 0,
                     }
                 )
-                children = s.get("children") or []
-                flatten(children)
+                flatten(s.get("children") or [], s)
 
         if isinstance(result, list):
             if result and "selectionRange" in result[0]:
                 flatten(result)
             else:
+                # Flat SymbolInformation: the parent is only named, so look
+                # its kind up among the other symbols of the same document.
+                kinds = {s.get("name", ""): s.get("kind", 0) for s in result}
                 for s in result:
                     loc = s.get("location", {})
                     rng = loc.get("range", {})
@@ -1058,6 +1090,8 @@ def parse_lsp_response(method, response, max_results):
                             "col": start.get("character", 0) + 1,
                             "context": s.get("name", ""),
                             "kind": s.get("kind", 0),
+                            "container": s.get("containerName") or "",
+                            "container_kind": kinds.get(s.get("containerName") or "", 0),
                         }
                     )
 
@@ -1149,10 +1183,13 @@ def cmd_start(config):
         lang = get_running_language(config)
         with open(pid_file) as f:
             pid = f.read().strip()
-        print(f"LSP server already running (PID: {pid}, language: {lang})")
+        print(
+            f"LSP server already running (PID: {pid}, language: {lang}, "
+            f"root: {get_running_root(config)})"
+        )
         return
 
-    for f in [pid_file, get_lang_file(config)]:
+    for f in [pid_file, get_lang_file(config), get_root_file(config)]:
         if os.path.exists(f):
             try:
                 os.remove(f)
@@ -1202,7 +1239,8 @@ def cmd_start(config):
                         pass
                 print(
                     f"LSP server started (PID: {pid_text}, "
-                    f"language: {lang}, label: {detected['label']})"
+                    f"language: {lang}, label: {detected['label']}, "
+                    f"root: {PROJECT_ROOT})"
                 )
                 return
             time.sleep(0.1)
@@ -1222,6 +1260,8 @@ def cmd_start(config):
         f.write(str(proc.pid))
     with open(get_lang_file(config), "w") as f:
         f.write(detected["language"])
+    with open(get_root_file(config), "w") as f:
+        f.write(PROJECT_ROOT)
 
     # Keep the daemon alive while the LSP server is alive. The broker
     # thread is daemonic, so we need a foreground wait here.
@@ -1233,7 +1273,7 @@ def cmd_start(config):
         # LSP died — clean up the marker files so `status` reports
         # accurately on the next call.
         broker.stop()
-        for f in [pid_file, get_lang_file(config), SOCKET_PATH]:
+        for f in [pid_file, get_lang_file(config), get_root_file(config), SOCKET_PATH]:
             if os.path.exists(f):
                 try:
                     os.remove(f)
@@ -1248,7 +1288,7 @@ def cmd_stop(config):
     if not is_running(config):
         print("LSP server is not running.")
         # Clean up any stale leftovers.
-        for f in [pid_file, get_lang_file(config), SOCKET_PATH]:
+        for f in [pid_file, get_lang_file(config), get_root_file(config), SOCKET_PATH]:
             if os.path.exists(f):
                 try:
                     os.remove(f)
@@ -1318,7 +1358,7 @@ def cmd_stop(config):
     else:
         print("LSP server stopped")
 
-    for f in [pid_file, get_lang_file(config), SOCKET_PATH]:
+    for f in [pid_file, get_lang_file(config), get_root_file(config), SOCKET_PATH]:
         if os.path.exists(f):
             try:
                 os.remove(f)
@@ -1337,7 +1377,9 @@ def cmd_status(config):
                     pid = f.read().strip()
             except OSError:
                 pass
-        print(f"running (PID: {pid}, language: {lang})")
+        print(
+            f"running (PID: {pid}, language: {lang}, root: {get_running_root(config)})"
+        )
     else:
         print("stopped")
 
@@ -1622,6 +1664,7 @@ def print_usage():
     print()
     print("Commands:")
     print("  start     Auto-detect language and start LSP server")
+    print("            --root DIR  project directory (default: $LSP_ROOT or $HOME)")
     print("  stop      Stop the LSP server")
     print("  status    Show server status")
     print("  language  Print detected language")
@@ -1637,6 +1680,25 @@ def print_usage():
     print("Supported methods: references, definition, hover, symbols, diagnostics")
 
 
+def _set_project_root(args):
+    """--root DIR (or --root=DIR) wins over LSP_ROOT; both fall back to HOME."""
+    global PROJECT_ROOT
+
+    root = os.environ.get("LSP_ROOT") or None
+    for i, arg in enumerate(args):
+        if arg == "--root" and i + 1 < len(args):
+            root = args[i + 1]
+        elif arg.startswith("--root="):
+            root = arg[len("--root=") :]
+
+    if root:
+        root = os.path.abspath(os.path.expanduser(root))
+        if not os.path.isdir(root):
+            print(f"ERROR: Project root is not a directory: {root}")
+            sys.exit(1)
+        PROJECT_ROOT = root.rstrip("/") or "/"
+
+
 def main():
     if len(sys.argv) < 2:
         print_usage()
@@ -1649,6 +1711,7 @@ def main():
         print_usage()
         return
 
+    _set_project_root(sys.argv[2:])
     config = load_config()
 
     if command == "start":
